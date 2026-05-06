@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.steipete.macos-automator-mcp</string>
+
+    <!-- Edit MCP_HTTP_HOST: 127.0.0.1 = local only (safest, requires SSH tunnel for remote);
+         0.0.0.0 = all interfaces (use only with Tailscale ACL or similar). -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MCP_TRANSPORT</key>
+        <string>http</string>
+        <key>MCP_HTTP_HOST</key>
+        <string>0.0.0.0</string>
+        <key>MCP_HTTP_PORT</key>
+        <string>7421</string>
+        <key>MCP_HTTP_PATH</key>
+        <string>/mcp</string>
+        <key>LOG_LEVEL</key>
+        <string>INFO</string>
+        <key>PATH</key>
+        <string>/Users/REPLACE_USERNAME/.local/node24/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/REPLACE_USERNAME/.local/node24/bin/node</string>
+        <string>/Users/REPLACE_USERNAME/macos-automator-mcp/dist/server.js</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/REPLACE_USERNAME/macos-automator-mcp</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/REPLACE_USERNAME/Library/Logs/macos-automator-mcp.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/REPLACE_USERNAME/Library/Logs/macos-automator-mcp.err.log</string>
+
+    <!-- ProcessType=Interactive keeps the agent in the user's GUI session,
+         which is what allows it to hold TCC permissions (Screen Recording,
+         Accessibility, Automation). Background processes are denied these
+         permissions on macOS. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
