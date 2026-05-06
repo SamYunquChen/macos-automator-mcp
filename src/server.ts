@@ -82,6 +82,127 @@ async function main() {
     }
   }
 
+  // server is built per-transport below; tools live in buildServer()
+
+  const transportType = (process.env.MCP_TRANSPORT ?? "stdio").toLowerCase();
+  if (transportType === "http") {
+    const port = Number.parseInt(process.env.MCP_HTTP_PORT ?? "7421", 10);
+    const host = process.env.MCP_HTTP_HOST ?? "127.0.0.1";
+    const mcpPath = process.env.MCP_HTTP_PATH ?? "/mcp";
+
+    // Per-session transport map. The MCP Streamable-HTTP spec keys connections
+    // by Mcp-Session-Id; an `initialize` request without that header creates a
+    // brand-new transport (and a brand-new McpServer) so concurrent clients
+    // do not collide on transport state.
+    const transports = new Map<string, StreamableHTTPServerTransport>();
+    const sessionServers = new Map<string, McpServer>();
+
+    const httpServer = createHttpServer(async (req, res) => {
+      if (!req.url || !req.url.startsWith(mcpPath)) {
+        res.writeHead(404, { "Content-Type": "text/plain" }).end("Not Found");
+        return;
+      }
+      try {
+        const sessionIdHeader =
+          (req.headers["mcp-session-id"] as string | undefined) ?? undefined;
+
+        let parsedBody: unknown = undefined;
+        if (req.method === "POST") {
+          parsedBody = await readJsonBody(req);
+        }
+
+        let transport: StreamableHTTPServerTransport | undefined =
+          sessionIdHeader ? transports.get(sessionIdHeader) : undefined;
+
+        if (!transport) {
+          if (sessionIdHeader) {
+            res
+              .writeHead(404, { "Content-Type": "application/json" })
+              .end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  error: { code: -32001, message: "Unknown session" },
+                  id: null,
+                }),
+              );
+            return;
+          }
+          if (req.method !== "POST" || !sdkTypes.isInitializeRequest(parsedBody)) {
+            res
+              .writeHead(400, { "Content-Type": "application/json" })
+              .end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  error: {
+                    code: -32000,
+                    message:
+                      "Bad Request: missing Mcp-Session-Id, and request is not an initialize",
+                  },
+                  id: null,
+                }),
+              );
+            return;
+          }
+          // New session: build a fresh server + transport, register cleanup hooks.
+          const sessionServer = buildServer();
+          const newTransport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => randomUUID(),
+            onsessioninitialized: (sid) => {
+              transports.set(sid, newTransport);
+              sessionServers.set(sid, sessionServer);
+              logger.debug("MCP session initialized", { sessionId: sid });
+            },
+          });
+          newTransport.onclose = () => {
+            const sid = newTransport.sessionId;
+            if (sid) {
+              transports.delete(sid);
+              const s = sessionServers.get(sid);
+              sessionServers.delete(sid);
+              s?.close().catch(() => {});
+              logger.debug("MCP session closed", { sessionId: sid });
+            }
+          };
+          await sessionServer.connect(newTransport);
+          transport = newTransport;
+        }
+
+        await transport.handleRequest(req, res, parsedBody);
+      } catch (err) {
+        logger.error("HTTP request handling failed", { error: (err as Error).message });
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain" }).end("Internal Server Error");
+        }
+      }
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
+    if (!IS_E2E_TESTING) {
+      logger.info(`MCP server listening on http://${host}:${port}${mcpPath}`);
+    }
+
+    const shutdown = async () => {
+      logger.info("Shutting down macos_automator MCP Server (HTTP)...");
+      httpServer.close();
+      for (const [, s] of sessionServers) await s.close().catch(() => {});
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  } else {
+    const server = buildServer();
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+
+    process.on("SIGINT", async () => {
+      logger.info("Shutting down macos_automator MCP Server (stdio)...");
+      await server.close();
+      process.exit(0);
+    });
+  }
+}
+
+function buildServer(): McpServer {
   const server = new McpServer({
     name: "macos_automator", // Matches the key in mcp.json
     version: pkg.version, // Dynamically use version from package.json
@@ -511,62 +632,7 @@ async function main() {
     },
   );
 
-  const transportType = (process.env.MCP_TRANSPORT ?? "stdio").toLowerCase();
-  if (transportType === "http") {
-    const port = Number.parseInt(process.env.MCP_HTTP_PORT ?? "7421", 10);
-    const host = process.env.MCP_HTTP_HOST ?? "127.0.0.1";
-    const mcpPath = process.env.MCP_HTTP_PATH ?? "/mcp";
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-    });
-    await server.connect(transport);
-
-    const httpServer = createHttpServer(async (req, res) => {
-      if (!req.url || !req.url.startsWith(mcpPath)) {
-        res.writeHead(404, { "Content-Type": "text/plain" }).end("Not Found");
-        return;
-      }
-      try {
-        let parsedBody: unknown = undefined;
-        if (req.method === "POST") {
-          parsedBody = await readJsonBody(req);
-        }
-        await transport.handleRequest(req, res, parsedBody);
-      } catch (err) {
-        logger.error("HTTP request handling failed", { error: (err as Error).message });
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain" }).end("Internal Server Error");
-        }
-      }
-    });
-
-    await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
-    if (!IS_E2E_TESTING) {
-      logger.info(`MCP server listening on http://${host}:${port}${mcpPath}`);
-    }
-
-    process.on("SIGINT", async () => {
-      logger.info("Shutting down macos_automator MCP Server (HTTP)...");
-      httpServer.close();
-      await server.close();
-      process.exit(0);
-    });
-    process.on("SIGTERM", async () => {
-      logger.info("Shutting down macos_automator MCP Server (HTTP, SIGTERM)...");
-      httpServer.close();
-      await server.close();
-      process.exit(0);
-    });
-  } else {
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-
-    process.on("SIGINT", async () => {
-      logger.info("Shutting down macos_automator MCP Server (stdio)...");
-      await server.close();
-      process.exit(0);
-    });
-  }
+  return server;
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
