@@ -134,3 +134,85 @@ export type GetScriptingTipsInput = z.infer<typeof GetScriptingTipsInputSchema>;
 
 // Output is always { content: [{ type: "text", text: "string_output" }] }
 // No specific Zod schema needed for output beyond what MCP SDK handles.
+
+export const ScreenshotInputSchema = z
+  .object({
+    mode: z
+      .enum(["fullscreen", "display", "window", "area"])
+      .optional()
+      .default("fullscreen")
+      .describe(
+        "What to capture. 'fullscreen' = all displays merged into one image. 'display' = a single display (use display_index). 'window' = a specific window (use window_id). 'area' = a rectangle (use area).",
+      ),
+    display_index: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("1-based display index. Required when mode='display'. Pass 1 for the main display."),
+    window_id: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        "Window ID. Required when mode='window'. Discoverable via `execute_script` running an AppleScript that queries window IDs.",
+      ),
+    area: z
+      .object({
+        x: z.number().int().nonnegative(),
+        y: z.number().int().nonnegative(),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+      })
+      .optional()
+      .describe(
+        "Rectangle to capture. Required when mode='area'. Origin is top-left of the primary display, in points (not pixels).",
+      ),
+    format: z
+      .enum(["png", "jpg", "tiff", "pdf"])
+      .optional()
+      .default("png")
+      .describe("Image format. Defaults to 'png'."),
+    include_cursor: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("If true, the mouse cursor is rendered into the screenshot."),
+    max_dimension: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .default(1568)
+      .describe(
+        "Downscale so the longest edge is at most this many pixels (uses macOS `sips -Z`). Defaults to 1568 (matches Anthropic vision input limit; saves bandwidth). Set to 0 to disable downscaling.",
+      ),
+    output_path: z
+      .string()
+      .optional()
+      .describe(
+        "Optional absolute POSIX path to save the screenshot to. If omitted, capture goes to a temp file that is deleted after the response is built.",
+      ),
+    return_inline: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe(
+        "If true (default), the response includes the image as a base64 image content block. Set to false when output_path is set and you only want the path back (e.g., very large captures).",
+      ),
+  })
+  .refine(
+    (data) => data.mode !== "display" || data.display_index !== undefined,
+    { message: "display_index is required when mode='display'", path: ["display_index"] },
+  )
+  .refine(
+    (data) => data.mode !== "window" || data.window_id !== undefined,
+    { message: "window_id is required when mode='window'", path: ["window_id"] },
+  )
+  .refine((data) => data.mode !== "area" || data.area !== undefined, {
+    message: "area is required when mode='area'",
+    path: ["area"],
+  });
+
+export type ScreenshotInput = z.infer<typeof ScreenshotInputSchema>;

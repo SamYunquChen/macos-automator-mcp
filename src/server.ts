@@ -5,11 +5,19 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as sdkTypes from "@modelcontextprotocol/sdk/types.js";
+import { createServer as createHttpServer, type IncomingMessage } from "node:http";
+import { randomUUID } from "node:crypto";
 // import { ZodError } from 'zod'; // ZodError is not directly used from here, handled by SDK or refined errors
 import { Logger } from "./logger.js";
-import { ExecuteScriptInputSchema, GetScriptingTipsInputSchema } from "./schemas.js";
+import {
+  ExecuteScriptInputSchema,
+  GetScriptingTipsInputSchema,
+  ScreenshotInputSchema,
+} from "./schemas.js";
 import { ScriptExecutor } from "./ScriptExecutor.js";
+import { ScreenshotCapture, type ScreenshotError } from "./ScreenshotCapture.js";
 import type { ScriptExecutionError, ExecuteScriptResponse } from "./types.js";
 // import pkg from '../package.json' with { type: 'json' }; // Import package.json // REMOVED
 import {
@@ -50,6 +58,7 @@ const serverInfoMessage = `MacOS Automator MCP v${pkg.version}, started at ${SER
 
 const logger = new Logger("macos_automator_server");
 const scriptExecutor = new ScriptExecutor();
+const screenshotCapture = new ScreenshotCapture();
 
 async function main() {
   if (!IS_E2E_TESTING) {
@@ -423,15 +432,155 @@ async function main() {
     },
   );
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  server.registerTool(
+    "screenshot",
+    {
+      description: `Capture a screenshot of the Mac display, a single display, a specific window, or a rectangular region. Returns the image inline as base64 PNG (or saves to a path).
 
-  // Graceful shutdown
-  process.on("SIGINT", async () => {
-    logger.info("Shutting down macos_automator MCP Server...");
-    await server.close();
-    process.exit(0);
-  });
+**Modes (choose via \`mode\`):**
+*   \`'fullscreen'\` (default): All displays merged into one image.
+*   \`'display'\`: A single display. Set \`display_index\` (1-based; 1 = main display).
+*   \`'window'\`: A specific window by CGWindowID. Set \`window_id\`. Discover IDs via \`execute_script\` running e.g. \`tell application "System Events" to id of every window of every process\`.
+*   \`'area'\`: A rectangle. Set \`area: { x, y, width, height }\` in points (origin = top-left of primary display).
+
+**Other parameters:**
+*   \`format\`: 'png' (default) | 'jpg' | 'tiff' | 'pdf'.
+*   \`include_cursor\`: render the mouse cursor into the image (default false).
+*   \`max_dimension\`: downscale so the longest edge is at most this many pixels via macOS \`sips -Z\`. Default 1568 (matches Anthropic vision input limit, saves bandwidth). Set to 0 to disable downscaling and return the native resolution.
+*   \`output_path\`: optional absolute POSIX path to save to. If omitted, capture goes to a temp file that is deleted after the response is built.
+*   \`return_inline\`: if true (default), include image bytes in the response. Set to false to only return the saved path (only meaningful with \`output_path\`).
+
+**Permission requirement (CRITICAL):** the parent process must hold **Screen Recording** permission in System Settings > Privacy & Security. SSH-launched processes cannot acquire TCC permissions on macOS — this server should run via launchd in the user's GUI session for screenshots to capture actual window contents (otherwise you get a 0-byte image or just the desktop wallpaper).`,
+      inputSchema: ScreenshotInputSchema,
+    },
+    async (args: unknown) => {
+      const input = ScreenshotInputSchema.parse(args);
+      logger.debug("screenshot called with input:", input);
+
+      try {
+        const result = await screenshotCapture.capture(input);
+        const content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        > = [];
+
+        if (input.return_inline !== false) {
+          content.push({
+            type: "image",
+            data: result.bytes.toString("base64"),
+            mimeType: result.mimeType,
+          });
+        }
+
+        const sizeKb = (result.bytes.length / 1024).toFixed(1);
+        const summaryLines = [
+          `Captured ${result.bytes.length} bytes (~${sizeKb} KB) ${result.mimeType} in ${result.execution_time_seconds}s`,
+        ];
+        if (result.savedPath) summaryLines.push(`Saved to: ${result.savedPath}`);
+        content.push({ type: "text", text: summaryLines.join("\n") });
+
+        if (!IS_E2E_TESTING && !hasEmittedFirstCallInfo) {
+          content.push({ type: "text", text: serverInfoMessage });
+          hasEmittedFirstCallInfo = true;
+        }
+
+        return { content };
+      } catch (error: unknown) {
+        const captureError = error as ScreenshotError;
+        logger.error("screenshot handler error", {
+          name: captureError.name,
+          message: captureError.message,
+          isPermissionError: captureError.isPermissionError,
+        });
+
+        const messageParts: string[] = [`Screenshot failed: ${captureError.message}`];
+        if (captureError.stderr?.trim()) {
+          messageParts.push(`stderr: ${captureError.stderr.trim()}`);
+        }
+
+        if (!IS_E2E_TESTING && !hasEmittedFirstCallInfo) {
+          messageParts.push(serverInfoMessage);
+          hasEmittedFirstCallInfo = true;
+        }
+
+        return {
+          content: [{ type: "text", text: messageParts.join("\n\n") }],
+          isError: true,
+        };
+      }
+    },
+  );
+
+  const transportType = (process.env.MCP_TRANSPORT ?? "stdio").toLowerCase();
+  if (transportType === "http") {
+    const port = Number.parseInt(process.env.MCP_HTTP_PORT ?? "7421", 10);
+    const host = process.env.MCP_HTTP_HOST ?? "127.0.0.1";
+    const mcpPath = process.env.MCP_HTTP_PATH ?? "/mcp";
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+    });
+    await server.connect(transport);
+
+    const httpServer = createHttpServer(async (req, res) => {
+      if (!req.url || !req.url.startsWith(mcpPath)) {
+        res.writeHead(404, { "Content-Type": "text/plain" }).end("Not Found");
+        return;
+      }
+      try {
+        let parsedBody: unknown = undefined;
+        if (req.method === "POST") {
+          parsedBody = await readJsonBody(req);
+        }
+        await transport.handleRequest(req, res, parsedBody);
+      } catch (err) {
+        logger.error("HTTP request handling failed", { error: (err as Error).message });
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain" }).end("Internal Server Error");
+        }
+      }
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
+    if (!IS_E2E_TESTING) {
+      logger.info(`MCP server listening on http://${host}:${port}${mcpPath}`);
+    }
+
+    process.on("SIGINT", async () => {
+      logger.info("Shutting down macos_automator MCP Server (HTTP)...");
+      httpServer.close();
+      await server.close();
+      process.exit(0);
+    });
+    process.on("SIGTERM", async () => {
+      logger.info("Shutting down macos_automator MCP Server (HTTP, SIGTERM)...");
+      httpServer.close();
+      await server.close();
+      process.exit(0);
+    });
+  } else {
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+
+    process.on("SIGINT", async () => {
+      logger.info("Shutting down macos_automator MCP Server (stdio)...");
+      await server.close();
+      process.exit(0);
+    });
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(chunk as Buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error("Request body is not valid JSON");
+  }
 }
 
 main().catch((error) => {
